@@ -15,7 +15,7 @@ Mantid `SaveMD` v2 histogram files (`.nxs`) and MDNorm workspace pairs can be re
 
 ## Installation
 
-`PHysicalTDA.jl` is not yet registered. It supports Julia 1.10 (LTS) and every later 1.x release.
+`PHysicalTDA.jl` is not yet registered. It requires Julia 1.11 or later within the 1.x series.
 
 ```julia
 using Pkg
@@ -258,6 +258,7 @@ alternative is requested.
 
 ## Unreleased
 
+- Minimum supported Julia version raised to 1.11; CI covers 1.11, 1.12, 1.13 and the latest stable 1.x release.
 - New: `rebin_to_resolution`, `upsample_mask` and `band_supports(result, rebin)` (resolution-matched
   rebinning and supports on the original grid).
 - New: `ridge_dispersions(result, qs, ωs; centre)` uses an existing segmentation; `centre=:weighted`
@@ -321,7 +322,7 @@ The old names refer to the same functions, so existing code and results are unch
 - `threshold` accepts any `Real`.
 - Repaired plotting helpers, examples, and documentation.
 - New tests for segmentation and the optional conventions.
-- Supports Julia 1.10 (LTS) onward; CI tests 1.10, 1.11, 1.12 and the latest release.
+- At the 0.1.2 release, support started at Julia 1.10 (LTS); see Unreleased for the current minimum.
 
 ## Plotting
 
