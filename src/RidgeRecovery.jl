@@ -512,6 +512,12 @@ function _connected_ridge_parents(c; max_gap_rows::Integer=0)
             end
         end
     end
+    # Keep edge-pinned candidates distinct from interior candidates across missing rows.
+    function edge_side(g)
+        all(id -> c.nodes[id].iω <= 2,g.candidates) && return -1
+        all(id -> c.nodes[id].iω >= length(c.ω)-1,g.candidates) && return 1
+        return 0
+    end
     # Match disconnected endpoints only, across a bounded missing-candidate interval.
     # The maximum energy displacement is scaled by the actual elapsed momentum.
     for iq in 1:length(c.q), a in c.groups_by_q[iq]
@@ -520,7 +526,7 @@ function _connected_ridge_parents(c; max_gap_rows::Integer=0)
         ea = (c.ω[ga.lo]+c.ω[ga.hi])/2
         for jq in iq+2:min(length(c.q),iq+max_gap_rows+1)
             candidates = [(abs((c.ω[c.groups[b].lo]+c.ω[c.groups[b].hi])/2-ea),b)
-                          for b in c.groups_by_q[jq] if !backward[b] &&
+                          for b in c.groups_by_q[jq] if !backward[b] && edge_side(ga) == edge_side(c.groups[b]) &&
                           _uf_find!(par,Int(a)) != _uf_find!(par,Int(b))]
             isempty(candidates) && continue
             distance,b = minimum(candidates)
@@ -713,7 +719,7 @@ a tail or a flank of a feature outside the window. Such a track is tested column
 of the intensity over the `span` (meV) next to the edge: a Gaussian line is concave within one standard deviation
 of its centre and convex beyond it, so a convex edge (curvature > `nσ` errors) places the maximum outside the
 window, while a concave edge places it at the window. Tracks with more convex than concave columns are removed
-(`action=:drop`) or only reported (`action=:flag`); the others are kept and listed in `at_edge`. Tracks that leave
+(`action=:drop`) or only reported (`action=:flag`); the others (including inconclusive fits) are kept and listed in `at_edge`. Tracks that leave
 the edge somewhere are kept, and their edge columns are listed in `truncated` (a mode running out of the window).
 `span` of about half the energy resolution (FWHM) is appropriate; `σ` is the intensity error of the map.
 """
@@ -743,7 +749,7 @@ function prune_edge_tracks(r::ChildRidgeResult; σ=nothing, span::Real, nσ::Rea
             convex = count(((k, e),) -> k > nσ * e, curv)
             rec = (; parent=ip, child=b, columns=length(cols), concave, convex,
                    q=(c.q[first(cols)], c.q[last(cols)]), ω=Float64(T[b, first(cols)]))
-            if concave > convex
+            if concave >= convex
                 push!(at_edge, rec); push!(rows, b)
             else
                 push!(dropped, rec)
