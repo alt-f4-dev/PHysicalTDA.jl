@@ -147,7 +147,10 @@ struct QFIResult
     nbins::Vector{Int}
     T::Float64
     σsys::Vector{Float64}
+    systematic_bound::Bool
 end
+
+QFIResult(FQ, σFQ, nbins, T, σsys) = QFIResult(FQ, σFQ, nbins, T, σsys, false)
 
 QFIResult(FQ, σFQ, nbins, T) = QFIResult(FQ, σFQ, nbins, T, zeros(length(FQ)))
 
@@ -166,7 +169,9 @@ Momentum-resolved QFI `F_Q(q_i, T) = Σ_j K_T(ω_j) S(q_i, ω_j) Δω_j` over th
 - `Δω`     :: bin widths (scalar or vector); inferred from `ωs` by default
               ([`energy_bin_widths`](@ref)).
 - `σ_sys`  :: optional `nq × nω` systematic uncertainties fully correlated across the energies of a
-              row, such as `σ_background` from [`cut_path`](@ref); `σsys_i = Σ_j K_T Δω_j σ_sys,ij`.
+              row; use the histogram/cut overload for background errors; `σsys_i = Σ_j K_T Δω_j σ_sys,ij`.
+
+`covariance` holds unique off-diagonal `(i,j,value)` entries in column-major linear indexing, with `σ` supplying the diagonal. `systematic_bound=true` treats `σ_sys` as a bound under unknown correlations rather than an independent one-standard-deviation source. A bound on standard deviation is not a confidence interval.
 
 Bins where `S` (or `σ`) is `NaN` are treated as unmeasured and skipped. Because
 `K_T ≥ 0`, restricting the sum to measured bins of a non-negative magnetic response
@@ -179,16 +184,19 @@ function qfi(S::AbstractMatrix{<:Real}, ωs, T::Real;
              ωrange::Tuple{<:Real,<:Real}=(0, Inf),
              Δω=nothing,
              kB::Real=KB_MEV_PER_K,
-             σ_sys::Union{Nothing,AbstractMatrix{<:Real}}=nothing)
+             σ_sys::Union{Nothing,AbstractMatrix{<:Real}}=nothing, covariance=(), weights=nothing, systematic_bound::Bool=false)
     _check_grid(S, ωs)
     _check_same_size(σ, S, "σ")
     _check_same_size(mask, S, "mask")
     _check_same_size(σ_sys, S, "σ_sys")
+    _check_same_size(weights, S, "weights")
+    weights === nothing || all(x -> isfinite(x) && 0 <= x <= 1, weights) || throw(ArgumentError("weights must lie in [0,1]"))
     K = [qfi_kernel(ω, T; kB=kB) for ω in ωs]
     w = _energy_weights(ωs, Δω)
     cols = _included_columns(ωs, ωrange)
     nq = size(S, 1)
     FQ = zeros(Float64, nq); var = zeros(Float64, nq); nb = zeros(Int, nq); sys = zeros(Float64, nq)
+    coefficients = isempty(covariance) ? nothing : zeros(size(S))
     @inbounds for (jj, j) in enumerate(axes(S, 2))
         cols[jj] || continue
         c = K[jj] * w[jj]
@@ -198,26 +206,42 @@ function qfi(S::AbstractMatrix{<:Real}, ωs, T::Real;
             isnan(s) && continue
             e = σ === nothing ? 0.0 : Float64(σ[i, j])
             isnan(e) && continue
-            FQ[ii] += c * s
-            var[ii] += (c * e)^2
+            a = weights === nothing ? c : c * weights[i,j]
+            weights !== nothing && iszero(weights[i,j]) && continue
+            coefficients === nothing || (coefficients[ii,jj] = a)
+            FQ[ii] += a * s
+            var[ii] += (a * e)^2
             nb[ii] += 1
             if σ_sys !== nothing
                 b = Float64(σ_sys[i, j])
-                isfinite(b) && (sys[ii] += c * abs(b))
+                isfinite(b) && (sys[ii] += a * abs(b))
             end
         end
     end
-    return QFIResult(FQ, sqrt.(var), nb, Float64(T), sys)
+    if coefficients !== nothing
+        σ === nothing && throw(ArgumentError("covariance requires diagonal standard deviations σ"))
+        for (i,j,v) in covariance
+            1 <= i < j <= length(S) && isfinite(v) || throw(ArgumentError("invalid off-diagonal covariance entry"))
+            r = mod1(i,nq)
+            r == mod1(j,nq) || continue
+            var[r] += 2 * coefficients[i] * coefficients[j] * v
+        end
+    end
+    any(x -> x < -1e-10, var) && throw(ArgumentError("negative propagated variance"))
+    return QFIResult(FQ, sqrt.(max.(var,0)), nb, Float64(T), sys, systematic_bound)
 end
 
 """
     qfi_uncertainty(r::QFIResult; scale_σ=0, systematic=true)
 
 Total one-standard-deviation uncertainty of `F_Q`: the statistical `σFQ`, the correlated systematic `σsys`
-(with `systematic = true`) and a relative scale uncertainty `scale_σ · F_Q`, added in quadrature.
+(with `systematic = true`) and a relative scale uncertainty `scale_σ · F_Q`, added in quadrature for independent sources. With `systematic_bound=true` in the result, all contributions are added linearly to bound arbitrary correlations.
 """
 function qfi_uncertainty(r::QFIResult; scale_σ::Real=0, systematic::Bool=true)
     isfinite(scale_σ) && scale_σ >= 0 || throw(ArgumentError("scale_σ must be finite and non-negative; got $scale_σ."))
+    if r.systematic_bound && systematic
+        return r.σFQ .+ r.σsys .+ abs.(scale_σ .* r.FQ)
+    end
     return sqrt.(r.σFQ .^ 2 .+ (systematic ? r.σsys .^ 2 : 0.0) .+ (scale_σ .* r.FQ) .^ 2)
 end
 
@@ -401,7 +425,7 @@ Band-resolved QFI returned by [`band_qfi`](@ref). With `nb` bands and `nq` momen
 - `ξ`, `σξ` :: `nb × nq` relative contributions `F_Q^(b) / F_Q` (Eq. S31) and their
   uncertainties; `NaN` where `F_Q ≤ 0`. The denominator is the QFI over the
   measured domain, i.e. `ξ_b^obs` when only part of the spectrum was measured.
-  `σξ` is statistical; a correlated systematic shifts band and total together.
+  `σξ` is statistical; additive systematics need not cancel; `σξ` conditions on their values. A common multiplicative scale cancels.
 - `σsys` :: `nb × nq` correlated systematic uncertainty of each band (zeros without `σ_sys`).
 
 `total.FQ == vec(sum(FQ; dims=1)) .+ FQres` up to rounding.
@@ -424,61 +448,72 @@ BandQFIResult(total, FQ, σFQ, FQres, σres, ξ, σξ) = BandQFIResult(total, FQ
     band_qfi(S, result, ωs, T; support=:components, kwargs...)
 
 Band-resolved QFI (Eq. S29) for disjoint supports `C^(b)`, given either as a vector
-of `nq × nω` Bool masks or as an [`adaptive_autosplitbands2d`](@ref) result (see
+of `nq × nω` Boolean masks or fractional weights, or as an [`adaptive_autosplitbands2d`](@ref) result (see
 [`band_supports`](@ref)). Keywords are as for [`qfi`](@ref).
 
 The decomposition is linear in `S` for fixed supports and exact over the measured
-bins: `F_Q = Σ_b F_Q^(b) + F_Q^(res)`. Overlapping supports raise an error.
+bins: `F_Q = Σ_b F_Q^(b) + F_Q^(res)`. Boolean supports must be disjoint. Real-valued membership weights must be in [0,1] and sum to at most one per bin; the residual receives the complement. Weights are fixed for uncertainty propagation, and fractional allocations at unresolved junctions are model-dependent.
 
 The supports must be on the grid of `S`. The segmentation itself is
 data-dependent, so it is usually run on the intensity map and the supports are
 then applied to the converted `S_mag` on the same grid.
 """
-function band_qfi(S::AbstractMatrix{<:Real}, supports::AbstractVector{<:AbstractMatrix{Bool}},
+function band_qfi(S::AbstractMatrix{<:Real}, supports::AbstractVector{<:AbstractMatrix{<:Real}},
                   ωs, T::Real;
                   σ::Union{Nothing,AbstractMatrix{<:Real}}=nothing,
                   ωrange::Tuple{<:Real,<:Real}=(0, Inf),
                   Δω=nothing,
                   kB::Real=KB_MEV_PER_K,
-                  σ_sys::Union{Nothing,AbstractMatrix{<:Real}}=nothing)
+                  σ_sys::Union{Nothing,AbstractMatrix{<:Real}}=nothing, covariance=(), systematic_bound::Bool=false)
     _check_grid(S, ωs)
+    coverage = zeros(Float64, size(S))
     for (b, M) in enumerate(supports)
-        size(M) == size(S) ||
-            throw(DimensionMismatch("support $b has size $(size(M)); expected $(size(S))."))
-    end
-    coverage = zeros(Int, size(S))
-    for M in supports
+        size(M) == size(S) || throw(DimensionMismatch("support $b must match S"))
+        all(x -> isfinite(x) && 0 <= x <= 1, M) || throw(ArgumentError("support weights must lie in [0,1]"))
         coverage .+= M
     end
-    any(>(1), coverage) && throw(ArgumentError("band supports overlap; band-resolved QFI requires disjoint supports."))
-
-    kw = (σ=σ, ωrange=ωrange, Δω=Δω, kB=kB, σ_sys=σ_sys)
+    any(>(1 + 8eps(Float64)), coverage) && throw(ArgumentError("band supports overlap or weights sum above one"))
+    kw = (;σ, ωrange, Δω, kB, σ_sys, covariance, systematic_bound)
     total = qfi(S, ωs, T; kw...)
-    nb, nq = length(supports), size(S, 1)
-    FQ = zeros(Float64, nb, nq); σFQ = zeros(Float64, nb, nq); σsys = zeros(Float64, nb, nq)
-    for (b, M) in enumerate(supports)
-        rb = qfi(S, ωs, T; mask=M, kw...)
-        FQ[b, :] .= rb.FQ
-        σFQ[b, :] .= rb.σFQ
-        σsys[b, :] .= rb.σsys
+    nb, nq = length(supports), size(S,1)
+    FQ, σFQ, σsys = zeros(nb,nq), zeros(nb,nq), zeros(nb,nq)
+    for (b,M) in enumerate(supports)
+        rb = qfi(S, ωs, T; weights=M, kw...)
+        FQ[b,:], σFQ[b,:], σsys[b,:] = rb.FQ, rb.σFQ, rb.σsys
     end
-    rres = qfi(S, ωs, T; mask=coverage .== 0, kw...)
-
-    ξ = fill(NaN, nb, nq); σξ = fill(NaN, nb, nq)
-    @inbounds for i in 1:nq
-        F = total.FQ[i]
-        F > 0 || continue
-        varF = total.σFQ[i]^2
-        for b in 1:nb
-            x = FQ[b, i] / F
-            ξ[b, i] = x
-            # ξ = a / (a + rest) with a and rest from disjoint (independent) bins.
-            vara = σFQ[b, i]^2
-            varrest = max(varF - vara, 0.0)
-            σξ[b, i] = sqrt((1 - x)^2 * vara + x^2 * varrest) / F
+    rres = qfi(S, ωs, T; weights=max.(1 .- coverage,0), kw...)
+    ξ, σξ = fill(NaN,nb,nq), fill(NaN,nb,nq)
+    c = [qfi_kernel(ω,T;kB) for ω in ωs] .* _energy_weights(ωs,Δω) .* _included_columns(ωs,ωrange)
+    for b in 1:nb
+        gradient = zeros(size(S))
+        for i in 1:nq
+            F = total.FQ[i]
+            F > 0 || continue
+            ξ[b,i] = FQ[b,i]/F
+            for j in eachindex(c)
+                isnan(S[i,j]) && continue
+                σ !== nothing && isnan(σ[i,j]) && continue
+                gradient[i,j] = c[j]*(supports[b][i,j]-ξ[b,i])/F
+            end
+        end
+        v = zeros(nq)
+        if σ !== nothing
+            for j in eachindex(c), i in 1:nq
+                iszero(gradient[i,j]) && continue
+                v[i] += (gradient[i,j]*σ[i,j])^2
+            end
+            for (i,j,x) in covariance
+                r = mod1(i,nq)
+                r == mod1(j,nq) || continue
+                v[r] += 2gradient[i]*gradient[j]*x
+            end
+        end
+        for i in 1:nq
+            total.FQ[i] > 0 || continue
+            σξ[b,i] = sqrt(max(v[i],0))
         end
     end
-    return BandQFIResult(total, FQ, σFQ, rres.FQ, rres.σFQ, ξ, σξ, σsys)
+    return BandQFIResult(total,FQ,σFQ,rres.FQ,rres.σFQ,ξ,σξ,σsys)
 end
 
 function band_qfi(S::AbstractMatrix{<:Real}, result::NamedTuple, ωs, T::Real;
@@ -523,7 +558,7 @@ much of the certificate rests on low energies near the elastic line. Returns `(l
 nqfi_lb, certified)`, with one row per limit and one column per momentum.
 """
 function qfi_sensitivity(S::AbstractMatrix{<:Real}, ωs, T::Real; lower_limits, upper::Real=Inf, m::Integer=1,
-                         nσ::Real=2, scale_σ::Real=0, systematic::Bool=true, σ=nothing, σ_sys=nothing, mask=nothing,
+                         nσ::Real=2, scale_σ::Real=0, systematic::Bool=true, σ=nothing, σ_sys=nothing, mask=nothing, covariance=(), systematic_bound::Bool=false,
                          Δω=nothing, kB::Real=KB_MEV_PER_K, kwargs...)
     limits = collect(Float64, lower_limits)
     isempty(limits) && throw(ArgumentError("supply at least one lower limit"))
@@ -531,7 +566,7 @@ function qfi_sensitivity(S::AbstractMatrix{<:Real}, ωs, T::Real; lower_limits, 
     FQ, σFQ, σsys, lb = (zeros(length(limits), nq) for _ in 1:4)
     certified = falses(length(limits), nq)
     for (k, emin) in enumerate(limits)
-        r = qfi(S, ωs, T; σ, σ_sys, mask, Δω, kB, ωrange=(emin, upper))
+        r = qfi(S, ωs, T; σ, σ_sys, mask, Δω, kB, covariance, systematic_bound, ωrange=(emin, upper))
         w = qfi_witness(r; m, nσ, scale_σ, systematic, kwargs...)
         FQ[k, :] .= r.FQ; σFQ[k, :] .= r.σFQ; σsys[k, :] .= r.σsys
         lb[k, :] .= w.nqfi_lb; certified[k, :] .= w.certified
@@ -543,14 +578,24 @@ end
     compare_band_qfi(a::BandQFIResult, b::BandQFIResult; nσ=2)
 
 Compare the band fractions `ξ` of the same spectrum from two sets of supports (for example resolution-matched and
-refined). Returns `(Δξ, σΔξ, ΔFQ, consistent)` with `Δξ = ξ_a − ξ_b`, `σΔξ = √(σξ_a² + σξ_b²)` (an upper bound,
-since the two share data) and `consistent = |Δξ| ≤ nσ σΔξ`, per band and momentum. The scale cancels in `ξ`.
+refined). Returns `(Δξ, σΔξ, ΔFQ, consistent)` with `Δξ = ξ_a − ξ_b`, `σΔξ = σξ_a + σξ_b` (an upper bound for unknown covariance) and `consistent = |Δξ| ≤ nσ σΔξ`, per band and momentum. The scale cancels in `ξ`. Pass `cross_covariance` for known paired fraction covariances or `independent=true` for separate independent data. Identical result objects have zero difference uncertainty.
 """
-function compare_band_qfi(a::BandQFIResult, b::BandQFIResult; nσ::Real=2)
+function compare_band_qfi(a::BandQFIResult, b::BandQFIResult; nσ::Real=2, cross_covariance=nothing, independent::Bool=false)
     size(a.ξ) == size(b.ξ) || throw(DimensionMismatch("band results must have the same bands and momenta"))
     nσ >= 0 || throw(ArgumentError("nσ must be non-negative; got $nσ."))
     Δξ = a.ξ .- b.ξ
-    σΔξ = sqrt.(a.σξ .^ 2 .+ b.σξ .^ 2)
+    σΔξ = if cross_covariance !== nothing
+        size(cross_covariance) == size(a.ξ) || throw(DimensionMismatch("cross covariance must match band fractions"))
+        independent && throw(ArgumentError("choose covariance or independence"))
+        all((abs.(cross_covariance) .<= a.σξ .* b.σξ .+ 1e-12) .| isnan.(a.σξ .* b.σξ)) || throw(ArgumentError("invalid cross covariance"))
+        sqrt.(max.(a.σξ .^ 2 .+ b.σξ .^ 2 .- 2 .* cross_covariance,0))
+    elseif a === b
+        zero.(a.σξ)
+    elseif independent
+        hypot.(a.σξ,b.σξ)
+    else
+        a.σξ .+ b.σξ
+    end
     return (Δξ=Δξ, σΔξ=σΔξ, ΔFQ=a.FQ .- b.FQ, consistent=BitMatrix(abs.(Δξ) .<= nσ .* σΔξ))
 end
 
@@ -705,3 +750,41 @@ function to_smag(I::AbstractMatrix{<:Real}, Qmag;
     σS = σ === nothing ? nothing : abs.(Float64.(σ) .* factor)
     return (S, σS)
 end
+
+# A histogram retains numerator covariance and the separate background bound through reductions.
+function _histogram_qfi_inputs(h::NormalizedHistogram{2}, scale, background_model)
+    energy_axis(h) == 2 || throw(ArgumentError("QFI requires momentum rows and energy columns"))
+    isfinite(scale) && scale > 0 || throw(ArgumentError("scale must be finite and positive"))
+    background_model in (:bound,:independent) || throw(ArgumentError("background_model must be :bound or :independent"))
+    bound = background_model === :bound
+    variance = bound ? get(h.meta,:counting_variance,h.D2) : h.D2
+    entries = bound ? get(h.meta,:counting_covariance,_numerator_covariance(h)) : _numerator_covariance(h)
+    σ = variance === nothing ? nothing : map((v,n) -> n>0 ? scale*sqrt(v)/n : NaN,variance,h.N)
+    bg = bound ? get(h.meta,:background_bound,nothing) : nothing
+    σ_sys = bg === nothing ? nothing : map((v,n) -> n>0 ? scale*v/n : NaN,bg,h.N)
+    covariance = [(i,j,scale^2*v/(h.N[i]*h.N[j])) for (i,j,v) in entries if h.N[i]>0 && h.N[j]>0]
+    return scale .* intensity(h), (;σ,σ_sys,covariance,systematic_bound=bg !== nothing && any(>(0),bg),Δω=diff(h.edges[2]))
+end
+
+"""
+    qfi(h::NormalizedHistogram{2}, T; scale=1, background_model=:bound, kwargs...)
+    qfi(cut::NamedTuple, T; kwargs...)
+
+Integrate a magnetic histogram or `cut_path` result with its actual energy-bin widths and counting covariance. The default `:bound` propagates the background uncertainty separately as a marginal standard-deviation bound, allowing arbitrary correlations with counting and between background estimates. `:independent` instead uses the legacy independent-source background variance; these are alternative assumptions. `scale` converts the magnetic response to absolute units.
+"""
+function qfi(h::NormalizedHistogram{2}, T::Real; scale::Real=1, background_model::Symbol=:bound, kwargs...)
+    S, kw = _histogram_qfi_inputs(h,scale,background_model)
+    return qfi(S,h.centres[2],T;kw...,kwargs...)
+end
+qfi(cut::NamedTuple,T::Real;kwargs...) = qfi(cut_histogram(cut),T;kwargs...)
+
+"""
+    band_qfi(h::NormalizedHistogram{2}, supports, T; scale=1, background_model=:bound, kwargs...)
+
+Apply disjoint or fractional supports to a magnetic histogram with the same uncertainty contract as `qfi(h,T)`.
+"""
+function band_qfi(h::NormalizedHistogram{2}, supports,T::Real;scale::Real=1,background_model::Symbol=:bound,kwargs...)
+    S, kw = _histogram_qfi_inputs(h,scale,background_model)
+    return band_qfi(S,supports,h.centres[2],T;kw...,kwargs...)
+end
+band_qfi(cut::NamedTuple,supports,T::Real;kwargs...) = band_qfi(cut_histogram(cut),supports,T;kwargs...)

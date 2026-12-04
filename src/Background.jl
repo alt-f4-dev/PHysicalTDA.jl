@@ -164,6 +164,12 @@ function _accumulate_cells!(sums, h, exclude, shell::F) where {F}
         D2 === nothing || (sums.V[c, j] += D2[i])
         sums.count[c, j] += 1
     end
+    for (a,b,v) in _numerator_covariance(h)
+        ia,ib = CartesianIndices(D)[a],CartesianIndices(D)[b]
+        N[ia]>0 && N[ib]>0 && !_excluded(exclude,ia) && !_excluded(exclude,ib) || continue
+        ca,cb = shell(ia),shell(ib)
+        ca>0 && ca==cb && ia[e]==ib[e] && (sums.V[ca,ia[e]] += 2v)
+    end
     return sums
 end
 
@@ -290,8 +296,7 @@ are filled in order:
 2. Along `|Q|`, linearly between measured shells, and from the nearest measured shell at the ends.
 3. Energies with no measured shell take `fallback` (a [`background_profile`](@ref), a number, or `nothing`).
 
-Filled cells take the larger neighbouring σ. Finally, if `smooth > 0`, a boxcar of width `smooth` (meV) is applied
-along energy to all energies at or above `smooth_from`. `qmax` defaults to the largest measured `|Q|`.
+Filled cells take the larger neighbouring σ as a marginal bound. Finally, if `smooth > 0`, a boxcar of width `smooth` (meV) is applied along energy to all energies at or above `smooth_from`. Its uncertainty bound is the weighted mean of the input marginal bounds, allowing unknown correlations among reused estimates. This does not estimate interpolation or background-model bias. `qmax` defaults to the largest measured `|Q|`.
 """
 function background_shells(h::NormalizedHistogram; exclude=nothing, dq::Real=0.15, qmax=nothing,
                            min_bins::Integer=40, interpolate::Symbol=:omega_then_q, smooth::Real=0.0,
@@ -328,20 +333,22 @@ function background_shells(h::NormalizedHistogram; exclude=nothing, dq::Real=0.1
             source[:, j] .= :fallback
         end
     end
-    smooth > 0 && _smooth_energy!(value, ω, smooth, smooth_from)
+    smooth > 0 && _smooth_energy!(value, σ, ω, smooth, smooth_from)
     return TabulatedBackground(qedges, collect(Float64, ω), collect(Float64, ωedges), value, σ, sums.count, source)
 end
 
-function _smooth_energy!(value, ω, width, from)
+function _smooth_energy!(value, σ, ω, width, from)
     js = findall(>=(from), ω)
     length(js) > 1 || return value
     hw = max(0, round(Int, width / (2 * mean(diff(ω)))))
     hw == 0 && return value
     for c in axes(value, 1)
-        row = value[c, js]
+        row, errors = value[c, js], σ[c, js]
         for (a, j) in enumerate(js)
-            window = filter(isfinite, view(row, max(1, a - hw):min(length(js), a + hw)))
-            isempty(window) || (value[c, j] = mean(window))
+            window = [k for k in max(1, a-hw):min(length(js), a+hw) if isfinite(row[k])]
+            isempty(window) && continue
+            value[c,j] = mean(row[window])
+            σ[c,j] = mean(errors[window]) # bound valid for arbitrary correlations between the input estimates
         end
     end
     return value
@@ -364,24 +371,28 @@ function magnetic_histogram(h::NormalizedHistogram, g; background=nothing, exclu
     norms = _background_norms(h, geom, background, reciprocal_basis)
     coords = geom === nothing ? i -> (0.0, 0.0) :
         i -> (norms[_momentum_index(geom, i)], h.centres[geom.energy][i[geom.energy]])
-    D, D2, N = _magnetic_arrays(h.D, h.D2, h.N, coords, g, background, mask)
-    return NormalizedHistogram(D, D2, N, h.edges, h.centres, h.names, h.units, h.frames, h.meta)
+    D, D2, N, bg = _magnetic_arrays(h.D, h.D2, h.N, coords, g, background, mask)
+    prior = get(h.meta,:background_bound,nothing)
+    prior === nothing || (bg .+= prior)
+    meta = merge(h.meta,(;background_bound=bg,counting_variance=get(h.meta,:counting_variance,h.D2),
+                         counting_covariance=get(h.meta,:counting_covariance,_numerator_covariance(h))))
+    return NormalizedHistogram(D, D2, N, h.edges, h.centres, h.names, h.units, h.frames, meta)
 end
 
 function _magnetic_arrays(D0, D20::V, N0, coords::F, g::G, background::B, mask) where {V,F,G,B}
-    D, N = zeros(size(D0)), zeros(size(D0))
+    D, N, bg = zeros(size(D0)), zeros(size(D0)), zeros(size(D0))
     D2 = D20 === nothing ? nothing : zeros(size(D0))
     for i in CartesianIndices(D0)
         _excluded(mask, i) && continue
         q, ω = coords(i)
         bin = _conversion_bin(D0, N0, g, background, i, q, ω)
         bin === nothing && continue
-        numerator, weight, var, _ = bin
+        numerator, weight, var, bound = bin
         weight > 0 || continue
-        D[i], N[i] = numerator, weight
+        D[i], N[i], bg[i] = numerator, weight, bound
         D2 === nothing || (D2[i] = D20[i] + var)
     end
-    return D, D2, N
+    return D, D2, N, bg
 end
 
 _gauss_shape(x, fwhm) = exp(-4log(2) * (x / fwhm)^2)

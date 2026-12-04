@@ -79,7 +79,7 @@ include(joinpath(@__DIR__, "fixtures", "synthetic_afm.jl"))
     @test total_moment_scale(intensity(zonex), model_zone, ω; window=(0.45, 7.5)).κ ≈ κtrue rtol = 0.03
 
     # QFI against the truth near the antiferromagnetic zone centre
-    r = qfi(κtrue .* cut.values, ω, truth.T; σ=κtrue .* cut.σ, σ_sys=κtrue .* cut.σ_background, ωrange=(0.45, Inf))
+    r = qfi(cut, truth.T; scale=κtrue, ωrange=(0.45, Inf))
     rtrue = qfi(model, ω, truth.T; ωrange=(0.45, Inf))
     i = argmin(abs.(hs .- 0.45))
     @test r.FQ[i] ≈ rtrue.FQ[i] rtol = 0.08

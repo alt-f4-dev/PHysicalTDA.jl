@@ -96,3 +96,30 @@ end
     r = adaptive_autosplitbands2d(I, qs, ωs; verbose=false, ridge_max_gap_rows=3)
     @test r.ridge_diagnostics[:gap_edges] >= 1
 end
+
+@testset "Separated background bound through histogram reductions" begin
+    h = rg_histogram(([0.0,1.0],[0.0],[1.0,2.0]),reshape([9.0,99.0,9.0,99.0],2,1,2),ones(2,1,2))
+    conv = reshape([1.0,0.0,1.0,0.0],2,1,2)
+    bk = (q,e) -> (1.0,0.5)
+    cut = cut_path(h,[(0.0,0.0),(1.0,0.0)];width=0.0,step=1.0,conv,background=bk)
+    @test cut.values ≈ [8.0 8.0]
+    @test cut.counting_variance == ones(1,2)
+    @test cut.σ_background == fill(0.5,1,2)
+    r = qfi(cut,0.0)
+    @test only(r.FQ) ≈ 64
+    @test only(r.σFQ) ≈ sqrt(32)
+    @test only(r.σsys) ≈ 4
+    @test only(qfi_uncertainty(r)) ≈ sqrt(32)+4
+    independent = qfi(cut,0.0;background_model=:independent)
+    @test only(independent.σFQ)^2 ≈ 40
+    @test iszero(only(independent.σsys))
+    hc = rebin(cut_histogram(cut);factors=(1,2))
+    @test only(hc.meta.background_bound) ≈ 1
+    @test only(hc.meta.counting_variance) ≈ 2
+    @test only(qfi(hc,0.0).σsys) ≈ 4
+    converted = magnetic_histogram(h,conv;background=bk)
+    via = cut_path(converted,[(0.0,0.0),(1.0,0.0)];width=0.0,step=1.0)
+    @test via.values ≈ cut.values
+    @test via.background_bound ≈ cut.background_bound
+    @test via.counting_variance ≈ cut.counting_variance
+end

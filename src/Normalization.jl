@@ -382,14 +382,14 @@ Scale from the first-moment sum rule, momentum by momentum. For each row `i` of 
 
     M₁(i) = Σ_ω ω (1 - e^{-ω/k_B T}) S(i, ω) Δω
 
-over `window`, which is the zero-temperature first moment. With the model `S_model` per magnetic ion on the same
+over positive energy `window`, the finite-temperature first moment restricted to that window under detailed balance and momentum reciprocity. With the model `S_model` per magnetic ion on the same
 grid, `κ_i = correction · M₁_model(i) / M₁(i)`, where `correction` is the ratio of the true to the model first
 moment (for linear spin waves, the correction of the near-neighbour correlator). A row is used when it is finite
 across the window, `M₁ > min_snr σ_M₁` (skipped if `σ` is `nothing`), and, if `model_full` (each row's full
 model first moment) is given, the window holds at least `min_fraction` of it.
 
 Returns `(κ, κ_lo, κ_q, M1, σM1, M1_model, used)`: `κ` is the median over the rows used, and
-`κ_lo = (correction - correction_σ)/correction · quantile(κ_q, low_quantile)`.
+`κ_lo = (correction - correction_σ)/correction · quantile(κ_q, low_quantile)`, a sensitivity estimate rather than a calibrated confidence limit.
 """
 function first_moment_scale(S::AbstractMatrix{<:Real}, σ, ωs, model::AbstractMatrix{<:Real}; T::Real, window,
                             Δω=nothing, model_full=nothing, correction::Real=1.0, correction_σ::Real=0.0,
@@ -398,10 +398,11 @@ function first_moment_scale(S::AbstractMatrix{<:Real}, σ, ωs, model::AbstractM
     σ === nothing || size(σ) == size(S) || throw(DimensionMismatch("σ must match S"))
     size(S, 2) == length(ωs) || throw(DimensionMismatch("S must have one column per energy"))
     model_full === nothing || length(model_full) == size(S, 1) || throw(DimensionMismatch("one model_full per row"))
-    T > 0 && correction > 0 && 0 <= correction_σ < correction || throw(ArgumentError("invalid T or correction"))
+    isfinite(T) && T >= 0 && correction > 0 && 0 <= correction_σ < correction || throw(ArgumentError("invalid T or correction"))
     js, Δ = _sum_rule_window(ωs, window, Δω)
     kT = KB_MEV_PER_K * T
-    weight = [ωs[j] * (1 - exp(-ωs[j] / kT)) * Δ[j] for j in js]
+    all(j -> ωs[j] >= 0, js) || throw(ArgumentError("first-moment window must contain only nonnegative energy transfers"))
+    weight = [ωs[j] * (iszero(T) ? 1.0 : -expm1(-ωs[j] / kT)) * Δ[j] for j in js]
     moment(X, i) = all(j -> isfinite(X[i, j]), js) ? sum(weight[k] * X[i, j] for (k, j) in enumerate(js)) : NaN
     M1 = [moment(S, i) for i in axes(S, 1)]
     σM1 = σ === nothing ? fill(NaN, size(S, 1)) :

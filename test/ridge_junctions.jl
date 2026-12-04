@@ -90,3 +90,14 @@ end
     @test_throws DimensionMismatch resolve_branches(ch, σ[2:end, :]; resolution=(RJ_Γq, RJ_Γω))
     @test_throws ArgumentError branch_supports(di, ωs; halfwidth=0)
 end
+
+@testset "Multiple junction event selection and residual support" begin
+    found = [(4:5,[1,2,3],[6,7,8]),(14:15,[11,12,13],[16,17,18])]
+    @test PHysicalTDA._nearest_junction(found,14) == found[2]
+    b = BranchResolution([0.0,1.0],[1.0 2.0; 1.0 3.0],falses(2,2),JunctionFit[],NTuple{2,Int}[],NTuple{2,Float64}[])
+    ω = [1.0,2.0,3.0]
+    masks = branch_supports(b,ω;halfwidth=0.1,overlap=:residual)
+    @test !any(masks[1] .& masks[2]) && !any(masks[1][1,:] .| masks[2][1,:])
+    r = band_qfi(ones(2,3),masks,ω,0.0)
+    @test r.FQres[1] == r.total.FQ[1]
+end

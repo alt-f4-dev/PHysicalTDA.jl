@@ -131,14 +131,18 @@ end
 
 function _scatter_reciprocal(h,g,targets,shape,conv,background,norms,mask)
     return _scatter_reciprocal(h.D,h.D2,h.N,h.centres[g.energy],g,targets,shape,
-                               conv,background,norms,mask,_numerator_covariance(h))
+                               conv,background,norms,mask,_numerator_covariance(h),
+                               get(h.meta,:background_bound,nothing),get(h.meta,:counting_variance,h.D2),
+                               get(h.meta,:counting_covariance,_numerator_covariance(h)))
 end
 
-function _scatter_reciprocal(D,D2::V,N,energies,g,targets,shape,conv::C,background::B,norms,mask,source_cov) where {V,C,B}
+function _scatter_reciprocal(D,D2::V,N,energies,g,targets,shape,conv::C,background::B,norms,mask,source_cov,source_bound,source_counting,source_counting_cov) where {V,C,B}
     numerator,weight,systematic = zeros(shape),zeros(shape),zeros(shape)
     variance = D2 === nothing ? nothing : zeros(shape)
     cov = Dict{Tuple{Int,Int},Float64}()
-    active = isempty(source_cov) ? nothing : falses(size(D))
+    counting = source_counting === nothing ? nothing : zeros(shape)
+    countcov = Dict{Tuple{Int,Int},Float64}()
+    active = isempty(source_cov) && isempty(source_counting_cov) ? nothing : falses(size(D))
     n = prod(shape) ÷ last(shape)
     momentum_ids = LinearIndices(g.shape)
     dest = targets.destinations
@@ -156,7 +160,13 @@ function _scatter_reciprocal(D,D2::V,N,energies,g,targets,shape,conv::C,backgrou
             k = dest[j]+offset
             numerator[k] += d
             weight[k] += w
-            systematic[k] += σb
+            systematic[k] += σb + (source_bound === nothing ? 0.0 : source_bound[i])
+            if counting !== nothing
+                counting[k] += source_counting[i]
+                for l in first(entries):j-1
+                    _record_covariance!(countcov,counting,k,dest[l]+offset,source_counting[i])
+                end
+            end
             if variance !== nothing
                 variance[k] += var
                 for l in first(entries):j-1
@@ -167,16 +177,18 @@ function _scatter_reciprocal(D,D2::V,N,energies,g,targets,shape,conv::C,backgrou
     end
     if active !== nothing
         source_ids = CartesianIndices(D)
-        for (a,b,v) in source_cov
-            active[a] && active[b] || continue
-            as,oa = _target_entries(targets,momentum_ids,g,source_ids[a],n)
-            bs,ob = _target_entries(targets,momentum_ids,g,source_ids[b],n)
-            for j in as,k in bs
-                _record_covariance!(cov,variance,dest[j]+oa,dest[k]+ob,v)
+        for (entries_cov, out_cov, out_var) in ((source_cov,cov,variance),(source_counting_cov,countcov,counting))
+            for (a,b,v) in entries_cov
+                active[a] && active[b] || continue
+                as,oa = _target_entries(targets,momentum_ids,g,source_ids[a],n)
+                bs,ob = _target_entries(targets,momentum_ids,g,source_ids[b],n)
+                for j in as,k in bs
+                    _record_covariance!(out_cov,out_var,dest[j]+oa,dest[k]+ob,v)
+                end
             end
         end
     end
-    return numerator,variance,weight,_covariance_entries(cov),systematic
+    return numerator,variance,weight,_covariance_entries(cov),systematic,counting,_covariance_entries(countcov)
 end
 
 function _zone_bin(q,edges,linear,translations)
@@ -215,12 +227,12 @@ function _fold_to_zone(h,group,edges::NTuple{P},indices,translations) where {P}
     target = q -> _zone_bin(q,edges,linear,translations)
     targets = _momentum_targets(target,g,indices,ops,SVector{P,Float64}(map(first,edges)),translations)
     e = g.energy
-    D,D2,N,cov,_ = _scatter_reciprocal(h,g,targets,(shape...,size(h.D,e)),nothing,nothing,nothing,nothing)
+    D,D2,N,cov,bg,counting,countcov = _scatter_reciprocal(h,g,targets,(shape...,size(h.D,e)),nothing,nothing,nothing,nothing)
     centres = map(edge -> [(edge[i]+edge[i+1])/2 for i in 1:length(edge)-1],edges)
     names = [collect(("H","K","L")[1:P]);h.names[e]]
     units,frames = [fill("r.l.u.",P);h.units[e]],[fill("HKL",P);h.frames[e]]
     return _reduced_histogram(h,D,D2,N,[collect(edges);[h.edges[e]]],[collect(centres);[h.centres[e]]],cov;
-                              names,units,frames)
+                              names,units,frames, uncertainty_meta=(;background_bound=bg,counting_variance=counting,counting_covariance=countcov))
 end
 
 function _path_geometry(path,width,step,remainder::Symbol=:keep)
@@ -281,9 +293,9 @@ When the path length is not a multiple of `step`, `remainder` keeps the short fi
 
 With `metric = :cartesian`, `width`, `step` and the returned `s` are in Å⁻¹, measured with the reciprocal basis
 (`reciprocal_basis` or the histogram lattice); use it when a path includes `L` or the axes are not orthonormal.
-`fold` may also be a `Sunny.Crystal` (see [`reciprocal_point_group`](@ref)).
+`fold` may also be a `Sunny.Crystal` (see [`reciprocal_point_group`](@ref)). Only use crystallographic operations that preserve the measured response, accounting for magnetic order, field, domains and polarization; pass an explicit group when the response has lower symmetry.
 
-`σ` treats background uncertainties as independent between source bins. `σ_background` is `Σ N σ_b / Σ N g`, the bound for a background error fully correlated within each cut bin; it is zero without background uncertainties.
+`σ` treats background uncertainties as independent between source bins. `counting_variance` and `counting_covariance` omit background uncertainty, and `background_bound` is the numerator-level bound. `σ_background` is `Σ N σ_b / Σ N g`, the bound for a background error fully correlated within each cut bin; it is zero without background uncertainties. These are alternative background-error models: do not combine `σ` with `σ_background` in quadrature. Use `qfi(cut,T)` to propagate the separated channels.
 """
 function cut_path(h::NormalizedHistogram,path;width::Real,step::Real,fold=nothing,background=nothing,conv=nothing,
                   exclude=nothing,indices=nothing,translations::Bool=true,origin=nothing,reciprocal_basis=nothing,
@@ -307,14 +319,15 @@ end
     cut_histogram(cut) -> NormalizedHistogram
 
 Return a [`cut_path`](@ref) result as a two-axis histogram (`s`, `DeltaE`) holding the cut's numerator, numerator
-variance and denominator, with its shared-source covariance. [`rebin`](@ref), [`rebin_to_resolution`](@ref) and
+variance and denominator, with its shared-source covariance and separate counting variance, counting covariance and numerator background bound. [`rebin`](@ref), [`rebin_to_resolution`](@ref) and
 [`intensity`](@ref) then combine path and energy bins as `Σ(D - N b)/Σ(N g)`.
 """
 function cut_histogram(cut)
     all(k -> hasproperty(cut,k),(:numerator,:weight,:s_edges,:ω_edges)) || throw(ArgumentError("expected a cut_path result"))
     edges = [collect(Float64,cut.s_edges),collect(Float64,cut.ω_edges)]
     centres = [collect(Float64,cut.s),collect(Float64,cut.ω)]
-    meta = (;runs=NamedTuple[],q_convention=nothing,numerator_covariance=cut.numerator_covariance)
+    meta = (;runs=NamedTuple[],q_convention=nothing,numerator_covariance=cut.numerator_covariance,
+             background_bound=cut.background_bound,counting_variance=cut.counting_variance,counting_covariance=cut.counting_covariance)
     return NormalizedHistogram(copy(cut.numerator),cut.variance === nothing ? nothing : copy(cut.variance),copy(cut.weight),
                                edges,centres,["s","DeltaE"],[cut.s_units,"DeltaE"],["path","General Frame"],meta)
 end
@@ -335,7 +348,7 @@ function _cut_path(h,path,fold,background,conv,exclude,indices,translations,orig
     reach = transform === nothing ? path.reach : transform.reach
     targets = _momentum_targets(target,g,indices,ops,_zone_origin(origin,dim),translations,reach)
     shape = (length(path.edges)-1,size(h.D,g.energy))
-    numerator,variance,weight,cov,systematic = _scatter_reciprocal(h,g,targets,shape,conv,background,norms,mask)
+    numerator,variance,weight,cov,systematic,counting,countcov = _scatter_reciprocal(h,g,targets,shape,conv,background,norms,mask)
     valid = weight .> 0
     values = map((d,n) -> n>0 ? d/n : NaN,numerator,weight)
     σ = variance === nothing ? nothing : map((v,n) -> n>0 ? sqrt(v)/n : NaN,variance,weight)
@@ -344,5 +357,6 @@ function _cut_path(h,path,fold,background,conv,exclude,indices,translations,orig
     s = [(path.edges[i]+path.edges[i+1])/2 for i in 1:shape[1]]
     return (;values,σ,weight,s,ω=h.centres[g.energy],numerator,variance,valid,covariance,σ_background,
             s_edges=copy(path.edges),ω_edges=copy(h.edges[g.energy]),numerator_covariance=cov,
+            background_bound=systematic,counting_variance=counting,counting_covariance=countcov,
             s_units=transform === nothing ? "r.l.u." : "Å^-1")
 end

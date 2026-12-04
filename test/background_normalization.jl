@@ -230,3 +230,13 @@ end
     @test select_scale(table; among=("first moment", "total moment")).name == "first moment"
     @test_throws ArgumentError compare_scales([(name="a", κ=1.0)]; reference="b")
 end
+
+@testset "Background marginal bounds under smoothing and shared counts" begin
+    values = [1.0 2.0 3.0]
+    σ = [1.0 2.0 3.0]
+    PHysicalTDA._smooth_energy!(values,σ,[1.0,2.0,3.0],2.0,1.0)
+    @test σ ≈ [1.5 2.0 2.5]
+    h = bn_histogram(([0.0,1.0],[0.0],[1.0]),ones(2,1,1),ones(2,1,1))
+    h = NormalizedHistogram(h.D,h.D2,h.N,h.edges,h.centres,h.names,h.units,h.frames,merge(h.meta,(;numerator_covariance=[(1,2,1.0)])))
+    @test only(background_profile(h).σ) ≈ 1.0
+end

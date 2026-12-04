@@ -115,6 +115,7 @@ function _conversion_bin(D,N,conv::C,background::B,i,q,ω) where {C,B}
     g = _bin_value(conv,i)
     isfinite(g) || return nothing
     g>=0 || throw(ArgumentError("conversion must be nonnegative"))
+    g>0 || return nothing
     b,σ = _background_parts(_background_value(background,i,q,ω))
     isfinite(b) && isfinite(σ) || return nothing
     σ>=0 || throw(ArgumentError("background uncertainty must be nonnegative"))

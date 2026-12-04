@@ -285,6 +285,8 @@ function _branch_prediction(ω, qs, b, upto, i; k=3)
     return sum(e) / length(e) + slope * (qs[i] - sum(q) / length(q))
 end
 
+_nearest_junction(found,start) = found[argmin([abs(first(x[1])-start) for x in found])]
+
 """
     resolve_branches(r::ChildRidgeResult, σ; resolution, valid=nothing, labelling=:auto, min_side=4,
                      max_side=nothing, max_junction=nothing, max_approach=4, max_gap=nothing,
@@ -356,7 +358,7 @@ function resolve_branches(r::ChildRidgeResult, σ::AbstractMatrix{<:Real}; resol
         runs = Tuple{UnitRange{Int},Vector{Int},Vector{Int}}[]
         i = 1
         while i <= nq
-            if !resolved(a, b, i) || i == 1
+            if !resolved(a, b, i)
                 i += 1; continue
             end
             # i is resolved; look for an unresolved run starting at i + 1
@@ -387,11 +389,11 @@ function resolve_branches(r::ChildRidgeResult, σ::AbstractMatrix{<:Real}; resol
     end
     sort!(events)
     fits = JunctionFit[]; pairs = NTuple{2,Int}[]; spans = NTuple{2,Float64}[]
-    for (_, a, b) in events
+    for (start, a, b) in events
         found = junctions_of(a, b)        # recomputed: earlier exchanges may have moved it
         isempty(found) && continue
-        J, left, right = found[argmin([abs(first(x[1]) - first(found[1][1])) for x in found])]
-        any(f -> f[1] == (a, b) && f[2] == (qs[first(J)], qs[last(J)]), zip(pairs, spans)) && continue
+        J, left, right = _nearest_junction(found,start)
+        any(f -> minmax(f[1]...) == (a,b) && f[2] == (qs[first(J)], qs[last(J)]), zip(pairs,spans)) && continue
         lo(cols, x, y) = [min(ω[x, k], ω[y, k]) for k in cols]
         hi(cols, x, y) = [max(ω[x, k], ω[y, k]) for k in cols]
         seg(cols, e) = (q=qs[cols], ω=e, I=[peak(k, v) for (k, v) in zip(cols, e)])
@@ -430,14 +432,25 @@ end
 """
     branch_supports(b::BranchResolution, ωs; halfwidth, valid=nothing) -> Vector{BitMatrix}
 
-One support per branch, `|ω − ω_branch(q)| ≤ halfwidth`, restricted to measured bins. Supports of crossing
-branches overlap at the crossing.
+One support per branch, `|ω − ω_branch(q)| ≤ halfwidth`, restricted to measured bins. Supports of crossing branches overlap at the crossing. These geometric masks are not an additive decomposition of measured scattering. Use explicit fractional weights or `overlap=:residual` to exclude ambiguous bins from every branch and leave them in the QFI residual.
 """
-function branch_supports(b::BranchResolution, ωs; halfwidth::Real, valid=nothing)
+function branch_supports(b::BranchResolution, ωs; halfwidth::Real, valid=nothing, overlap::Symbol=:keep)
     halfwidth > 0 || throw(ArgumentError("halfwidth must be positive"))
     measured = valid === nothing ? trues(length(b.q), length(ωs)) : BitMatrix(valid)
-    return [BitMatrix([isfinite(b.ω[k, i]) && abs(ωs[j] - b.ω[k, i]) <= halfwidth && measured[i, j]
+    overlap in (:keep,:residual) || throw(ArgumentError("overlap must be :keep or :residual"))
+    size(measured) == (length(b.q),length(ωs)) || throw(DimensionMismatch("valid must match branch grid"))
+    masks = [BitMatrix([isfinite(b.ω[k, i]) && abs(ωs[j] - b.ω[k, i]) <= halfwidth && measured[i, j]
                        for i in eachindex(b.q), j in eachindex(ωs)]) for k in axes(b.ω, 1)]
+    if overlap === :residual
+        coverage = zeros(Int,size(measured))
+        for mask in masks
+            coverage .+= mask
+        end
+        for mask in masks
+            mask .&= coverage .== 1
+        end
+    end
+    return masks
 end
 
 """

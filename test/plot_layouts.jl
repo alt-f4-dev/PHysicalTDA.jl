@@ -21,7 +21,7 @@ else
         κ = afm_true_scale()
         S, σ, ω = κ .* cut.values, κ .* cut.σ, cut.ω
         hs = cut.s ./ sqrt(2)
-        r = qfi(S, ω, AFM.T; σ, σ_sys=κ .* cut.σ_background, ωrange=(0.45, Inf))
+        r = qfi(cut, AFM.T; scale=κ, ωrange=(0.45, Inf))
         low = falses(size(S)); low[:, ω .< 3] .= true
         br = band_qfi(S, [low, .!low], ω, AFM.T; σ, ωrange=(0.45, Inf))
         br2 = band_qfi(S, [low .& (ω' .< 2), .!(low .& (ω' .< 2))], ω, AFM.T; σ, ωrange=(0.45, Inf))

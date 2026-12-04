@@ -190,18 +190,14 @@ isolated, absolutely normalized magnetic response; `to_smag` performs the conver
 Systematic uncertainties enter the witness alongside the statistical one:
 
 ```julia
-r = qfi(κ .* cut.values, cut.ω, T; σ=κ .* cut.σ, σ_sys=κ .* cut.σ_background, ωrange=(0.45, Inf))
-qfi_uncertainty(r; scale_σ=σκ/κ)                   # statistical, correlated background and scale, in quadrature
+r = qfi(cut, T; scale=κ, ωrange=(0.45, Inf))
+qfi_uncertainty(r; scale_σ=σκ/κ)                   # counting covariance and background/scale uncertainty
 w = qfi_witness(r; S=5/2, m=1, scale_σ=σκ/κ)       # nQFI_lb = (F_Q − nσ σ_tot)/B
 sens = qfi_sensitivity(Smag, ωs, T; σ=σS, lower_limits=[0.35, 0.45, 0.55, 0.65], S=5/2)  # rows: E_min
 compare_band_qfi(band_qfi(Smag, coarse_masks, ωs, T; σ=σS), band_qfi(Smag, refined_masks, ωs, T; σ=σS))
 ```
 
-`σ_sys` is fully correlated across the energies of a momentum row, so it adds linearly over the
-energy integral (`r.σsys`); `scale_σ` is the relative uncertainty of the absolute scale. With neither,
-`nqfi_lower_bound` and `qfi_witness` are unchanged. `qfi_sensitivity` includes energies above each
-lower limit, `ω > E_min`. `compare_band_qfi` returns `Δξ`, a conservative `σΔξ` and whether the two
-sets of supports agree within `nσ`.
+The cut/histogram QFI overload uses actual bin widths, counting covariance, and a separate background standard-deviation bound. The bound allows arbitrary correlations between estimates and counting data; `qfi_uncertainty` adds the contributions linearly in this mode. It does not account for background-model bias or establish confidence-interval coverage. `background_model=:independent` instead uses the legacy independent-source error model. Never combine `cut.σ` (which already includes background variance) with `cut.σ_background`. For explicitly independent systematic sources the array API retains quadrature behavior. `compare_band_qfi` uses the sum of marginal statistical uncertainties as an upper bound, or accepts `cross_covariance` for paired fractions and `independent=true` for independent datasets. Fractions condition on fixed support membership and additive background values.
 
 ## Rebinning and child-ridge recovery
 
@@ -272,14 +268,14 @@ alternative is requested.
   last block, so every original bin keeps a parent-band support. The default, `:drop`, is unchanged.
 - `RidgeRecoveryParams(; include_energy_edges=true)` lets `find_ridge_candidates` and
   `recover_child_ridges` accept maxima in the first or last energy bin, for dispersion extrema at
-  the edge of a clipped energy window. The default, `false`, is unchanged.
+  the edge of a clipped energy window. See the changed defaults below.
 - New: background estimation (`exclusion_mask`, `momentum_magnitude`, `background_profile`,
   `background_shells`, `TabulatedBackground`, `magnetic_histogram`) and absolute normalization
   (`neutron_xs`, `formula_xs`, `elastic_fwhm`, `incoherent_scale`, `radial_elastic_profile`,
   `fit_powder_lines`, `powder_line_ratio`, `powder_line_flat`, `container_corrected_scale`,
   `first_moment_scale`, `total_moment_scale`, `compare_scales`, `select_scale`).
 - New: `adaptive_autosplitbands2d(...; max_slope, min_track_fraction, physical_units, resolution_estimate)`,
-  a callable `resolution_ω`, `resolution_report`, and the result fields `apparent_resolution_ω`,
+  a callable `resolution_ω` (evaluated once at the median row-maximum energy), `resolution_report`, and the result fields `apparent_resolution_ω`,
   `resolution_source`, `resolution_energy` and `ridge_long_beta0`. All are off by default.
 - Changed default: `include_energy_edges = true` in `ridge_peak_slices`, `build_ridge_topology`,
   `analyze_domain_topologies` and `RidgeRecoveryParams()`, matching `adaptive_autosplitbands2d` and
@@ -348,3 +344,11 @@ fig, ax = plot_ridge_workflow(I, hs, ωs; valid, segmentation=seg, candidates, c
 ```
 
 Each returns the figure and its axes by panel name; panels appear only for the results given.
+
+## Reduction and branch uncertainty conventions
+
+- `cut_histogram(cut)` preserves counting variance, counting covariance, and the numerator background bound during rebinning and integration. `qfi(h,T; scale=κ)` and `band_qfi(h,supports,T; scale=κ)` consume these fields for two-dimensional magnetic histograms. Array-based `qfi` and `band_qfi` accept `covariance=[(i,j,value), ...]` in column-major linear indexing, with $i<j$ and `σ` specifying the diagonal. The covariance describes the same units as the supplied spectrum. Cross-momentum covariance is retained upstream but does not enter an individual momentum's integral.
+- `branch_supports(branches, ωs; halfwidth=Γω, overlap=:residual)` preserves only nonoverlapping geometric support. The default `:keep` preserves overlapping masks for trajectory analysis. For a model-dependent allocation, pass fractional membership matrices to `band_qfi` with weights in [0,1] summing to at most one per measured bin. The residual carries unallocated spectral weight. This partitions the QFI integral without identifying an independent entanglement witness for each mode.
+- The resolution function selects a representative scalar width; it is not a per-bin resolution convolution. Pixel-based slope and smoothing estimates assume nearly uniform sampling. For QFI on nonuniform grids, use exact `Δω=diff(edges)` or the histogram overload.
+- Crystallographic folding requires physical response symmetry (magnetic order, domains, field, polarization and reciprocal periodicity). Use an explicit list of operations where the response has reduced symmetry. For nonorthogonal lattices use `metric=:cartesian` when defining physical cut widths.
+- The first-moment detailed-balance integral is a finite-temperature moment under momentum reciprocity. Its finite-window scale depends on the reference model and measured coverage. `κ_lo` is a sensitivity estimate, not a statistical confidence interval. The junction model assumes two isolated incoherently mixed modes and a local Gaussian resolution projection; ambiguous or poorly identifiable fits must not be interpreted as unique couplings.

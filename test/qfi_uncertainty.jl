@@ -1,3 +1,5 @@
+using LinearAlgebra
+
 @testset "QFI uncertainties" begin
     ωs = collect(0.25:0.25:6.0)
     T = 5.0
@@ -40,11 +42,37 @@
     @test a.total.σsys ≈ r.σsys
     @test vec(sum(a.σsys; dims=1)) ≈ r.σsys
     c = compare_band_qfi(a, a)
-    @test all(iszero, c.Δξ) && all(c.consistent)
+    @test all(iszero, c.Δξ) && all(iszero, c.σΔξ) && all(c.consistent)
     d = compare_band_qfi(a, b)
-    @test d.Δξ ≈ a.ξ .- b.ξ && d.σΔξ ≈ sqrt.(a.σξ .^ 2 .+ b.σξ .^ 2)
+    @test d.Δξ ≈ a.ξ .- b.ξ && d.σΔξ ≈ a.σξ .+ b.σξ
     @test any(!, compare_band_qfi(a, b; nσ=0).consistent)
     @test_throws DimensionMismatch compare_band_qfi(a, band_qfi(S, [low], ωs, T))
     dep = band_dependence(a; S=0.5, scale_σ=0.05)
     @test dep.nqfi_lb ≈ qfi_witness(a.total; S=0.5, scale_σ=0.05).nqfi_lb
+end
+
+@testset "Correlated QFI and fractional support closure" begin
+    S = [2.0 3.0]
+    ω = [1.0,2.0]
+    σ = [1.0 2.0]
+    cov = [(1,2,0.5)]
+    C = [1.0 0.5; 0.5 4.0]
+    c = [4.0,4.0]
+    r = qfi(S,ω,0.0;σ,covariance=cov)
+    @test only(r.σFQ)^2 ≈ dot(c,C*c)
+    ws = [[0.25 0.75],[0.5 0.25]]
+    br = band_qfi(S,ws,ω,0.0;σ,covariance=cov)
+    @test only(br.total.FQ) ≈ sum(br.FQ) + only(br.FQres)
+    for b in 1:2
+        a = c .* vec(ws[b])
+        d = (a - br.ξ[b,1]*c)/only(r.FQ)
+        @test br.σFQ[b,1]^2 ≈ dot(a,C*a)
+        @test br.σξ[b,1]^2 ≈ dot(d,C*d)
+    end
+    @test_throws ArgumentError band_qfi(S,[[0.8 0.5],[0.5 0.5]],ω,0.0)
+    x = band_qfi(S,[[true false]],ω,0.0;σ)
+    y = band_qfi(S,[[false true]],ω,0.0;σ)
+    @test compare_band_qfi(x,y).σΔξ ≈ 2 .* x.σξ
+    @test compare_band_qfi(x,y;cross_covariance=-x.σξ .* y.σξ).σΔξ ≈ 2 .* x.σξ
+    @test compare_band_qfi(x,y;independent=true).σΔξ ≈ sqrt(2) .* x.σξ
 end

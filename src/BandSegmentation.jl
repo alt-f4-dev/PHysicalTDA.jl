@@ -2005,6 +2005,7 @@ function adaptive_autosplitbands2d(Iqω_in::AbstractMatrix{<:Real}, qs, ωs;
     Γω_in, ω_resolution, source_ω = _supplied_energy_resolution(resolution_ω, Iqω, ωs, apparent_ω)
     radius_q, radius_ω_est, Γq, Γω = adaptive_resolution_radii(qs, ωs, Iqω; resolution_q=resolution_q, resolution_ω=Γω_in)
     source_q = resolution_q === nothing ? :default : :supplied
+    # Pixel radii and slope tolerances use mean grid spacing; physical_units assumes a nearly uniform grid.
     jump_ω = max_slope === nothing ? 0 : ceil(Int, max_slope * mean(diff(qs)) / mean(diff(ωs)) - 1e-9)
     # In resolution elements: one element per radius, as on a resolution-matched grid.
     pixels_q, pixels_ω = Γq / mean(diff(qs)), Γω / mean(diff(ωs))

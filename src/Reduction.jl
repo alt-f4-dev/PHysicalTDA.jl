@@ -13,9 +13,9 @@ end
 
 _covariance_entries(cov) = sort!(_CovarianceEntry[(i,j,v) for ((i,j),v) in cov if !iszero(v)])
 
-function _reduced_histogram(h, D, D2, N, edges, centres, cov; names=h.names, units=h.units, frames=h.frames)
+function _reduced_histogram(h, D, D2, N, edges, centres, cov; names=h.names, units=h.units, frames=h.frames, uncertainty_meta=(;))
     return NormalizedHistogram(D, D2, N, edges, centres, names, units, frames,
-                               merge(h.meta, (; numerator_covariance=cov)))
+                               merge(h.meta, (; numerator_covariance=cov), uncertainty_meta))
 end
 
 function _reduction_dims(dims, rank)
@@ -76,7 +76,13 @@ function _reduce_groups(h, groups, weight)
     centres = [[length(g) == 1 ? h.centres[d][first(g)] : (h.edges[d][first(g)]+h.edges[d][last(g)+1])/2
                 for g in gs] for (d,gs) in enumerate(groups)]
     D,D2,N,cov = _accumulate_groups(h.D, h.D2, h.N, groups, weight, _numerator_covariance(h))
-    return _reduced_histogram(h, D, D2, N, edges, centres, cov)
+    uncertainty_meta = (;)
+    if hasproperty(h.meta,:background_bound)
+        bg,_,_,_ = _accumulate_groups(h.meta.background_bound,nothing,h.N,groups,weight,())
+        _,counting,_,countcov = _accumulate_groups(h.D,h.meta.counting_variance,h.N,groups,weight,h.meta.counting_covariance)
+        uncertainty_meta = (;background_bound=bg,counting_variance=counting,counting_covariance=countcov)
+    end
+    return _reduced_histogram(h, D, D2, N, edges, centres, cov; uncertainty_meta)
 end
 
 """
