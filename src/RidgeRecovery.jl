@@ -451,7 +451,7 @@ Child ridges inside connected parent supports.
 4. The tracks form a ridge graph whose split, merge and crossing points are reported.
 
 Use [`child_ridge_dispersions`](@ref) for the tracks as variable-length segments. The second form
-runs [`find_ridge_candidates`](@ref) first. Supply a segmentation result or a collection of disjoint Boolean parent masks to retain the physical parent order, including parents with zero candidates. A `valid` mask excludes unmeasured bins, and tracks may contain gaps where no eligible continuation exists.
+runs [`find_ridge_candidates`](@ref) first. Supply a segmentation result or a collection of disjoint Boolean parent masks to retain the physical parent order, including parents with zero candidates. A `valid` mask excludes unmeasured bins, and tracks may contain gaps where no eligible continuation exists. Masked connected-parent recovery bridges up to `max_gap_rows=2` missing candidate rows using the expected slope; set it to zero to require adjacency.
 
 With the intensity errors `σ`, candidates whose prominence exceeds `params.min_significance` errors are kept
 even below the relative score floor. `merge_touching=true` joins parents whose supports touch, so that two
@@ -461,10 +461,11 @@ applies [`prune_edge_tracks`](@ref) with `span = edge_span` to tracks pinned to 
 function recover_child_ridges(Iqω::AbstractMatrix{<:Real}, qs, ωs;
                               params::RidgeRecoveryParams=RidgeRecoveryParams(), periodic_q::Bool=false,
                               parents=nothing, valid=nothing, σ=nothing, merge_touching::Bool=false,
-                              edge_tracks::Symbol=:keep, edge_span=nothing)
+                              edge_tracks::Symbol=:keep, edge_span=nothing, max_gap_rows::Integer=2)
+    max_gap_rows >= 0 || throw(ArgumentError("max_gap_rows must be nonnegative"))
     edge_tracks in (:keep, :drop, :flag) || throw(ArgumentError("edge_tracks must be :keep, :drop or :flag"))
     if edge_tracks !== :keep
-        r = recover_child_ridges(Iqω, qs, ωs; params, periodic_q, parents, valid, σ, merge_touching)
+        r = recover_child_ridges(Iqω, qs, ωs; params, periodic_q, parents, valid, σ, merge_touching, max_gap_rows)
         edge_span === nothing && throw(ArgumentError("give edge_span, about half the energy resolution (FWHM)"))
         span = edge_span
         return prune_edge_tracks(r; σ, span, action=edge_tracks).result
@@ -479,7 +480,7 @@ function recover_child_ridges(Iqω::AbstractMatrix{<:Real}, qs, ωs;
     measured = _ridge_valid(I, valid)
     if parents === nothing
         c, _ = _masked_ridge_candidates(I, q, ω, params, measured, (measured,); σ)
-        groups = _connected_ridge_parents(c)
+        groups = _connected_ridge_parents(c; max_gap_rows)
         return _child_ridge_result(c, groups, fill(measured, length(groups)))
     end
     domains = [_checked_ridge_mask(mask, size(I)) .& measured for mask in _ridge_parent_masks(parents, size(I))]
@@ -491,10 +492,11 @@ end
 
 recover_child_ridges(c::RidgeCandidates) = _child_ridge_result(c, _connected_ridge_parents(c), nothing)
 
-function _connected_ridge_parents(c)
+function _connected_ridge_parents(c; max_gap_rows::Integer=0)
     p = c.params
     ng = length(c.groups); par = collect(1:ng); rank = zeros(Int, ng)
     touch = max(0, round(Int, p.support_touch / mean(diff(c.ω))))
+    forward, backward = falses(ng), falses(ng)
     for iq in 1:length(c.q)-1
         A = c.groups_by_q[iq]; B = c.groups_by_q[iq+1]; ia = 1; ib = 1
         while ia <= length(A) && ib <= length(B)
@@ -505,8 +507,27 @@ function _connected_ridge_parents(c)
                 ib += 1
             else
                 _uf_union!(par, rank, Int(A[ia]), Int(B[ib]))
+                forward[A[ia]] = backward[B[ib]] = true
                 Int(ga.hi) <= Int(gb.hi) ? (ia += 1) : (ib += 1)
             end
+        end
+    end
+    # Match disconnected endpoints only, across a bounded missing-candidate interval.
+    # The maximum energy displacement is scaled by the actual elapsed momentum.
+    for iq in 1:length(c.q), a in c.groups_by_q[iq]
+        forward[a] && continue
+        ga = c.groups[a]
+        ea = (c.ω[ga.lo]+c.ω[ga.hi])/2
+        for jq in iq+2:min(length(c.q),iq+max_gap_rows+1)
+            candidates = [(abs((c.ω[c.groups[b].lo]+c.ω[c.groups[b].hi])/2-ea),b)
+                          for b in c.groups_by_q[jq] if !backward[b] &&
+                          _uf_find!(par,Int(a)) != _uf_find!(par,Int(b))]
+            isempty(candidates) && continue
+            distance,b = minimum(candidates)
+            distance <= p.max_slope*(c.q[jq]-c.q[iq]) || continue
+            _uf_union!(par,rank,Int(a),Int(b))
+            forward[a] = backward[b] = true
+            break
         end
     end
     roots = Dict{Int,Vector{Int32}}()

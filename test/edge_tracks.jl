@@ -94,3 +94,14 @@ end
     @test_throws ArgumentError subtract_elastic(I, ω; lineshape=shape)
     @test_throws DimensionMismatch subtract_elastic(I, ω[2:end])
 end
+
+@testset "Bounded missing-row ridge continuity" begin
+    qs = collect(range(0,1;length=41)); ωs = collect(0.0:0.025:5.0)
+    I = [et_gauss(ω-(1+2q),0.25) for q in qs,ω in ωs]
+    valid = trues(size(I)); valid[20:21,:] .= false
+    params = RidgeRecoveryParams(ωs,qs;max_slope=5.0)
+    r = recover_child_ridges(I,qs,ωs;params,valid,max_gap_rows=2)
+    @test sum(r.global_children) == 1
+    @test all(isnan,r.tracks[1][1,20:21])
+    @test sum(recover_child_ridges(I,qs,ωs;params,valid,max_gap_rows=0).global_children) == 2
+end
